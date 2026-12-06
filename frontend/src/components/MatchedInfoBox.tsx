@@ -209,7 +209,9 @@ has been matched with a tutor. Your child's tutor will reach out to you directly
         });
 
         if (!response.ok) {
-          throw new Error("Failed to unmatch pair");
+          const errorData = await response.json().catch(() => ({}));
+          alert(`Error: ${errorData.error || "Could not unmatch this pair. Please try again."}`);
+          return;
         }
 
         const data = await response.json();
@@ -217,7 +219,7 @@ has been matched with a tutor. Your child's tutor will reach out to you directly
         return data;
       } catch (error) {
         console.error("Error unmatching pair:", error);
-        throw error;
+        alert("Could not unmatch this pair. Check your connection and try again.");
       }
     });
   };
