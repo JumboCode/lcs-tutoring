@@ -352,71 +352,84 @@ export const unmatchPair = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Match not found" });
     }
 
-    // Moving tutor to unmatched table
+    // A repeat request (e.g. a second click) must not free another of the tutor's spots
+    if (!query[0].active) {
+      return res.status(400).json({ error: "This pair is already unmatched. Refresh the page." });
+    }
+
     const tutor_id = query[0].tutor_id;
+    const tutee_id = query[0].tutee_id;
+
+    // Do every read before any write, so a failed check leaves nothing half-done
+    let tutorRow: { id: number } | undefined;
     if (tutor_id.length === 7) {
-      const matched_tutor = await db
-        .select()
-        .from(matchedTable)
-        .where(eq(matchedTable.tutor_id, tutor_id));
-  
-      if (!matched_tutor || matched_tutor.length === 0) {
-        throw new Error("Tutor id does not exist in matched table");
-      }      
-  
-      const row = matched_tutor[0];
-      await db.insert(unmatchedTable).values({ tutor_id: row.tutor_id });
-  
-      const [deleteID] = await db
+      // a tutor has one matched row per tutee; free just one
+      [tutorRow] = await db
         .select({ id: matchedTable.id })
         .from(matchedTable)
         .where(eq(matchedTable.tutor_id, tutor_id))
         .limit(1);
-  
-      await db.delete(matchedTable).where(eq(matchedTable.id, deleteID.id));
+
+      if (!tutorRow) {
+        console.error(`unmatchPair: tutor ${tutor_id} was not in the matched table`);
+        return res.status(400).json({
+          error: "This tutor's match record is missing, so the pair can't be unmatched.",
+        });
+      }
     }
 
-    // Moving tutee to unmatched table
-    const tutee_id = query[0].tutee_id;
-    const matched_tutee = await db
-      .select()
+    const [tuteeRow] = await db
+      .select({ id: matchedTable.id })
       .from(matchedTable)
-      .where(eq(matchedTable.tutee_id, tutee_id));
+      .where(eq(matchedTable.tutee_id, tutee_id))
+      .limit(1);
 
-    if (!matched_tutee || matched_tutee.length === 0) {
-      throw new Error("Tutee id does not exist in matched table");
+    const writes: BatchItem<"pg">[] = [];
+
+    // Moving tutor to unmatched table
+    if (tutorRow) {
+      writes.push(
+        db.insert(unmatchedTable).values({ tutor_id }),
+        db.delete(matchedTable).where(eq(matchedTable.id, tutorRow.id))
+      );
     }
+
+    // Moving tutee to unmatched table. A tutee in an active match should have a
+    // matched row; if it is missing, unmatch them anyway so the match can still
+    // end, and the tutee ends up in unmatched where they belong.
+    if (tuteeRow) {
+      writes.push(db.delete(matchedTable).where(eq(matchedTable.tutee_id, tutee_id)));
+    } else {
+      console.warn(`unmatchPair: tutee ${tutee_id} was not in the matched table`);
+    }
+    writes.push(db.insert(unmatchedTable).values({ tutee_id }));
 
     if (query[0].flagged) {
-      await db
-        .update(tutorTable)
-        .set({ priority: true })
-        .where(eq(tutorTable.id, tutor_id));
-      await db
-        .update(tuteeTable)
-        .set({ priority: true })
-        .where(eq(tuteeTable.id, tutee_id));
+      writes.push(
+        db.update(tutorTable).set({ priority: true }).where(eq(tutorTable.id, tutor_id)),
+        db.update(tuteeTable).set({ priority: true }).where(eq(tuteeTable.id, tutee_id))
+      );
     }
 
-    const row = matched_tutee[0];
-    await db.insert(unmatchedTable).values({ tutee_id: row.tutee_id });
+    writes.push(
+      db
+        .update(approvedMatchesTable)
+        .set({
+          active: false,
+          inactive_date: new Date().toISOString().split("T")[0],
+          sent_email: false,
+          flagged: false,
+        })
+        .where(eq(approvedMatchesTable.id, Number(match_id)))
+    );
 
-    await db.delete(matchedTable).where(eq(matchedTable.tutee_id, tutee_id));
-
-    await db
-      .update(approvedMatchesTable)
-      .set({
-        active: false,
-        inactive_date: new Date().toISOString().split("T")[0],
-        sent_email: false,
-        flagged: false,
-      })
-      .where(eq(approvedMatchesTable.id, Number(match_id)));
+    // all writes succeed together or none do
+    await db.batch(writes as [BatchItem<"pg">, ...BatchItem<"pg">[]]);
 
     res.json({ success: true, message: "Pair unmatched" });
   } catch (error) {
     console.error(error);
-    res.status(500).send("Error moving to inactive");
+    res.status(500).json({ error: "Error unmatching pair" });
   }
 };
 
